@@ -1,0 +1,206 @@
+name: CI/CD — X/O O'yini
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Tekshiruv (CI)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: true
+
+    steps:
+      - name: Kodni yuklab olish
+        uses: actions/checkout@v4
+
+      - name: Node.js muhitini sozlash
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Asosiy fayllar va JS sintaksisini tekshirish
+        run: |
+          for file in index.html style.css script.js; do
+            if [ ! -s "$file" ]; then
+              echo "Xatolik: $file topilmadi yoki bo'sh!"
+              exit 1
+            fi
+          done
+          node --check script.js
+          echo "JavaScript sintaksisi to'g'ri."
+
+      - name: HTML, CSS va bog'lanmalarni tekshirish
+        run: |
+          node - <<'EOF'
+          const fs = require("fs");
+          const path = require("path");
+
+          const html = fs.readFileSync("index.html", "utf8");
+          const css = fs.readFileSync("style.css", "utf8");
+          const js = fs.readFileSync("script.js", "utf8");
+
+          // 1. Asosiy HTML tuzilmasi
+          const requiredHtmlTokens = [
+            "<!DOCTYPE html>",
+            "<html",
+            "<head>",
+            "<body>",
+            "<title>",
+            'href="style.css"',
+            'src="script.js"',
+          ];
+          for (const token of requiredHtmlTokens) {
+            if (!html.includes(token)) {
+              throw new Error("HTML tekshiruvi: '" + token + "' topilmadi.");
+            }
+          }
+
+          // 2. Lokal href/src havolalari mavjudligini tekshirish
+          const refRegex = /(?:href|src)="([^"]+)"/g;
+          let match;
+          while ((match = refRegex.exec(html)) !== null) {
+            const target = match[1];
+            if (
+              target.startsWith("http://") ||
+              target.startsWith("https://") ||
+              target.startsWith("data:") ||
+              target.startsWith("mailto:") ||
+              target.startsWith("#")
+            ) {
+              continue;
+            }
+            const cleanPath = target.split("?")[0].split("#")[0];
+            if (!fs.existsSync(path.resolve(cleanPath))) {
+              throw new Error("Buzilgan havola: '" + target + "' fayli topilmadi.");
+            }
+          }
+
+          // 3. script.js dagi getElementById ID lari HTML da borligini tekshirish
+          const htmlIds = new Set();
+          const idAttrRegex = /\bid="([^"]+)"/g;
+          while ((match = idAttrRegex.exec(html)) !== null) {
+            htmlIds.add(match[1]);
+          }
+          const getByIdRegex = /document\.getElementById\(\s*["']([^"']+)["']\s*\)/g;
+          while ((match = getByIdRegex.exec(js)) !== null) {
+            if (!htmlIds.has(match[1])) {
+              throw new Error("HTML da '#" + match[1] + "' elementi topilmadi.");
+            }
+          }
+
+          // 4. CSS qavslari muvozanatini tekshirish
+          const strippedCss = css
+            .replace(/\/\*[\s\S]*?\*\//g, "")
+            .replace(/(["'])(?:\\.|(?!\1).)*\1/g, "");
+          let balance = 0;
+          for (const ch of strippedCss) {
+            if (ch === "{") balance += 1;
+            else if (ch === "}") balance -= 1;
+            if (balance < 0) {
+              throw new Error("CSS tekshiruvi: ortiqcha '}' qavsi topildi.");
+            }
+          }
+          if (balance !== 0) {
+            throw new Error("CSS tekshiruvi: yopilmagan '{' qavsi bor.");
+          }
+
+          console.log("HTML, CSS, havolalar va DOM ID bog'lanmalari muvaffaqiyatli tasdiqlandi.");
+          EOF
+
+      - name: Lokal HTTP smoke-test
+        run: |
+          node - <<'EOF'
+          const http = require("http");
+          const fs = require("fs");
+          const path = require("path");
+
+          const mime = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+          };
+
+          const server = http.createServer((req, res) => {
+            const rel = req.url === "/" ? "/index.html" : req.url.split("?")[0];
+            const fp = path.join(process.cwd(), rel);
+            if (!fp.startsWith(process.cwd()) || !fs.existsSync(fp)) {
+              res.writeHead(404);
+              return res.end("Not found");
+            }
+            res.writeHead(200, { "Content-Type": mime[path.extname(fp)] || "application/octet-stream" });
+            fs.createReadStream(fp).pipe(res);
+          });
+
+          server.listen(0, "127.0.0.1", async () => {
+            try {
+              const { port } = server.address();
+              for (const route of ["/", "/style.css", "/script.js"]) {
+                const res = await fetch("http://127.0.0.1:" + port + route);
+                if (res.status !== 200) {
+                  throw new Error(route + " status " + res.status + " qaytardi");
+                }
+              }
+              console.log("HTTP smoke-test muvaffaqiyatli o'tdi.");
+            } catch (err) {
+              console.error(err);
+              process.exitCode = 1;
+            } finally {
+              server.close();
+            }
+          });
+          EOF
+
+  deploy:
+    name: GitHub Pages ga joylash (CD)
+    needs: ci
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Kodni yuklab olish
+        uses: actions/checkout@v4
+
+      - name: GitHub Pages ni sozlash
+        uses: actions/configure-pages@v5
+
+      - name: Statik fayllarni tayyorlash
+        run: |
+          mkdir -p _site
+          find . -maxdepth 1 \
+            ! -name '.' \
+            ! -name '.git' \
+            ! -name '.github' \
+            ! -name '_site' \
+            ! -name 'node_modules' \
+            -exec cp -r {} _site/ \;
+
+      - name: Pages artifaktini yuklash
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: GitHub Pages ga deploy qilish
+        id: deployment
+        uses: actions/deploy-pages@v4
